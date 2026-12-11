@@ -1,0 +1,732 @@
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SKIP_DIRS = {
+    '.git',
+    'node_modules',
+    '.next',
+    'dist',
+    'build',
+    '.venv',
+    'venv',
+    '__pycache__',
+    '.pytest_cache',
+    '.mypy_cache',
+    '.ruff_cache',
+    'coverage',
+    'vendor',
+    'target',
+    '.output',
+    '.nuxt',
+    '.svelte-kit',
+    '.turbo',
+    '.cache',
+}
+
+TEST_DIRS = {'tests', 'test', '__tests__'}
+
+ENV_TEMPLATE_SUFFIXES = ('.example', '.sample', '.template', '.dist')
+CLIENT_CODE_EXTS = {'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte'}
+JS_ERROR_EXTS = {'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'}
+SQL_EXTS = {'.sql'}
+DEPLOY_CONFIG_NAMES = {
+    'vite.config.ts',
+    'vite.config.js',
+    'vite.config.mjs',
+    'next.config.js',
+    'next.config.mjs',
+    'next.config.ts',
+    'nuxt.config.ts',
+    'nuxt.config.js',
+    'vercel.json',
+    'wrangler.toml',
+}
+
+CLIENT_ENV_VAR_RE = re.compile(
+    r'^(?:export\s+)?((?:NEXT_PUBLIC|VITE|PUBLIC|REACT_APP)_[A-Z0-9_]+)\s*=\s*(.+?)\s*$'
+)
+SENSITIVE_ENV_NAME_RE = re.compile(
+    r'(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|PASSWORD|ACCESS_TOKEN|AUTH_TOKEN|DATABASE_URL)'
+)
+HARDCODED_SECRET_RES = (
+    re.compile(r'["\'](sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})["\']'),
+    re.compile(r'["\'](sk_live_[A-Za-z0-9]{16,})["\']'),
+    re.compile(r'["\'](gh[po]_[A-Za-z0-9]{20,})["\']'),
+    re.compile(r'["\'](AIza[0-9A-Za-z_-]{20,})["\']'),
+    re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'),
+)
+HARDCODED_PREFIX_HINTS = ('sk-', 'sk_live_', 'ghp_', 'gho_', 'AIza', 'PRIVATE KEY-----')
+PLACEHOLDER_RE = re.compile(r'(?:your[-_]|example|placeholder|redacted|xxxx|dummy|changeme)', re.IGNORECASE)
+VITE_DEFINE_SECRET_RE = re.compile(
+    r'process\.env\.[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|PASSWORD)[A-Z0-9_]*'
+)
+
+RLS_CONTEXT_RE = re.compile(
+    r'(?:ENABLE\s+ROW\s+LEVEL\s+SECURITY|CREATE\s+POLICY|auth\.uid\s*\(|auth\.role\s*\()',
+    re.IGNORECASE,
+)
+CREATE_TABLE_RE = re.compile(
+    r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z_][\w]*\.)?([a-zA-Z_][\w]*)\s*\((.*?)\)\s*;',
+    re.IGNORECASE | re.DOTALL,
+)
+PII_COL_RE = re.compile(
+    r'\b(?:email|phone|password|token|secret|ssn|api_key|address)\b',
+    re.IGNORECASE,
+)
+ENABLE_RLS_RE = re.compile(
+    r'ALTER\s+TABLE\s+(?:[a-zA-Z_][\w]*\.)?([a-zA-Z_][\w]*)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY',
+    re.IGNORECASE,
+)
+POLICY_USING_TRUE_RE = re.compile(
+    r'CREATE\s+POLICY\b[^;]*?USING\s*\(\s*true\s*\)',
+    re.IGNORECASE | re.DOTALL,
+)
+CREATE_VIEW_RE = re.compile(
+    r'CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:[a-zA-Z_][\w]*\.)?([a-zA-Z_][\w]*)\b(.*?)\bAS\b',
+    re.IGNORECASE | re.DOTALL,
+)
+SECURITY_INVOKER_RE = re.compile(r'security_invoker\s*=\s*(?:true|on|1)\b', re.IGNORECASE)
+
+TENANT_SCOPE_COLS = {
+    'user_id',
+    'tenant_id',
+    'org_id',
+    'organization_id',
+    'account_id',
+    'workspace_id',
+    'team_id',
+}
+UNIQUE_INDEX_RE = re.compile(
+    r'CREATE\s+UNIQUE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?'
+    r'(?:[a-zA-Z_][\w]*\s+)?ON\s+(?:[a-zA-Z_][\w]*\.)?([a-zA-Z_][\w]*)\s*'
+    r'(?:USING\s+\w+\s*)?\(([^)]+)\)(.*?);',
+    re.IGNORECASE | re.DOTALL,
+)
+TABLE_UNIQUE_RE = re.compile(
+    r'(?:CONSTRAINT\s+[a-zA-Z_][\w]*\s+)?UNIQUE\s*(?:NULLS\s+(?:NOT\s+)?DISTINCT\s*)?\(([^)]+)\)',
+    re.IGNORECASE,
+)
+INLINE_IDEMPOTENCY_UNIQUE_RE = re.compile(
+    r'\bidempotency_key\b[^,\n;]*\bUNIQUE\b',
+    re.IGNORECASE,
+)
+
+JS_RESPONSE_STACK_RE = re.compile(
+    r'(?:res(?:\.status\([^)]*\))?\.(?:json|send)|(?:Next)?Response\.json|reply\.send|c\.json)\s*\([^;]*\b(?:err|error|e|exc)\.stack\b',
+    re.DOTALL,
+)
+PY_RESPONSE_TRACEBACK_RE = re.compile(
+    r'(?:JSONResponse|HTTPException|jsonify)\s*\([^)]*\btraceback\.format_(?:exc|exception)\s*\(',
+    re.DOTALL,
+)
+
+DOCKER_COPY_DOT_RE = re.compile(r'^\s*(?:COPY|ADD)\s+(?:--[^\s]+\s+)*\.(?:/|\s)', re.IGNORECASE | re.MULTILINE)
+LOCALHOST_URL_RE = re.compile(r'https?://(?:localhost|127\.0\.0\.1)(?::\d+)?\b', re.IGNORECASE)
+SOURCEMAP_TRUE_RE = re.compile(r'\bsourcemap\s*:\s*true\b')
+NEXT_SOURCEMAP_TRUE_RE = re.compile(r'\bproductionBrowserSourceMaps\s*:\s*true\b')
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    severity: str
+    file: str
+    line: int
+    summary: str
+    fix_prompt: str
+
+
+@dataclass
+class ScanReport:
+    target: str
+    scanned_files: int
+    findings: list[Finding] = field(default_factory=list)
+
+    @property
+    def passed(self) -> bool:
+        return not self.findings
+
+
+def _line_for_offset(text: str, offset: int) -> int:
+    return text.count('\n', 0, offset) + 1
+
+
+def _is_env_file(name: str) -> bool:
+    return name == '.env' or name.startswith('.env.')
+
+
+def _is_env_template(name: str) -> bool:
+    lower = name.lower()
+    return any(lower.endswith(suffix) for suffix in ENV_TEMPLATE_SUFFIXES)
+
+
+def _is_dockerfile(name: str) -> bool:
+    return name == 'Dockerfile' or name.startswith('Dockerfile.')
+
+
+def _load_gitignore_patterns(root: Path) -> list[str]:
+    gitignore = root / '.gitignore'
+    if not gitignore.is_file():
+        return []
+    patterns: list[str] = []
+    for raw in gitignore.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or line.startswith('!'):
+            continue
+        patterns.append(line.lstrip('/'))
+    return patterns
+
+
+def _is_ignored_by_gitignore(rel_posix: str, name: str, patterns: list[str]) -> bool:
+    for pat in patterns:
+        cleaned = pat.rstrip('/')
+        if fnmatch.fnmatch(rel_posix, cleaned) or fnmatch.fnmatch(name, cleaned):
+            return True
+        if fnmatch.fnmatch(rel_posix, f'*/{cleaned}'):
+            return True
+    return False
+
+
+def _get_git_tracked_files(root: Path) -> set[str]:
+    if not (root / '.git').exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ['git', 'ls-files'],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0:
+        return set()
+    return {line.strip().replace('\\', '/') for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _check_env_file(
+    rel_posix: str,
+    name: str,
+    text: str,
+    gitignore_patterns: list[str],
+    tracked_files: set[str],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    is_tracked = rel_posix in tracked_files
+    is_ignored = _is_ignored_by_gitignore(rel_posix, name, gitignore_patterns)
+    if is_tracked or not is_ignored:
+        reason = 'already tracked by git' if is_tracked else 'not ignored by .gitignore'
+        findings.append(
+            Finding(
+                rule_id='VC_ENV_NOT_IGNORED',
+                severity='high',
+                file=rel_posix,
+                line=1,
+                summary=f'Environment file {rel_posix} is {reason} and risks leaking secrets into version control.',
+                fix_prompt=(
+                    f'Add "{rel_posix}" (or ".env*") to .gitignore'
+                    + (f' and run "git rm --cached {rel_posix}"' if is_tracked else '')
+                    + ' so real credentials are never committed.'
+                ),
+            )
+        )
+
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        match = CLIENT_ENV_VAR_RE.match(stripped)
+        if not match:
+            continue
+        var_name, var_value = match.group(1), match.group(2).strip().strip('"\'')
+        if not var_value or not SENSITIVE_ENV_NAME_RE.search(var_name):
+            continue
+        findings.append(
+            Finding(
+                rule_id='VC_CLIENT_SECRET_EXPOSURE',
+                severity='critical',
+                file=rel_posix,
+                line=idx,
+                summary=f'Publicly prefixed client env var {var_name} looks like a server-only secret.',
+                fix_prompt=(
+                    f'Rename {var_name} in {rel_posix}:{idx} to remove the public browser prefix '
+                    'and read it only inside server-side routes or functions.'
+                ),
+            )
+        )
+
+    if name.startswith('.env.production'):
+        findings.extend(_check_localhost_lines(rel_posix, text))
+
+    return findings
+
+
+def _check_client_code(rel_posix: str, name: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    if any(hint in text for hint in HARDCODED_PREFIX_HINTS):
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith(('//', '#', '*', '/*')):
+                continue
+            for regex in HARDCODED_SECRET_RES:
+                match = regex.search(line)
+                if not match:
+                    continue
+                if PLACEHOLDER_RE.search(match.group(0)):
+                    continue
+                findings.append(
+                    Finding(
+                        rule_id='VC_CLIENT_SECRET_EXPOSURE',
+                        severity='critical',
+                        file=rel_posix,
+                        line=idx,
+                        summary='Hardcoded API key or private key detected in client-facing source code.',
+                        fix_prompt=(
+                            f'Remove the hardcoded credential at {rel_posix}:{idx}, rotate the key if already pushed, '
+                            'and move the call behind a server-side environment variable.'
+                        ),
+                    )
+                )
+                break
+
+    if name.startswith('vite.config.') and 'define' in text and 'process.env.' in text:
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if VITE_DEFINE_SECRET_RE.search(line):
+                findings.append(
+                    Finding(
+                        rule_id='VC_CLIENT_SECRET_EXPOSURE',
+                        severity='critical',
+                        file=rel_posix,
+                        line=idx,
+                        summary='Vite define() injects a server secret env var directly into the client bundle.',
+                        fix_prompt=(
+                            f'Remove the server secret from define() at {rel_posix}:{idx} '
+                            'and proxy those calls through a backend API endpoint.'
+                        ),
+                    )
+                )
+
+    return findings
+
+
+def _parse_table_columns(body: str) -> dict[str, bool]:
+    cols: dict[str, bool] = {}
+    for raw_line in body.splitlines():
+        line = raw_line.strip().rstrip(',')
+        if not line or line.startswith('--'):
+            continue
+        upper = line.upper()
+        if upper.startswith(('PRIMARY KEY', 'UNIQUE', 'CONSTRAINT', 'FOREIGN KEY', 'CHECK')):
+            continue
+        col_match = re.match(r'^"?([a-zA-Z_][\w]*)"?\s+[A-Z]+', line, re.IGNORECASE)
+        if not col_match:
+            continue
+        col_name = col_match.group(1).lower()
+        is_non_null = bool(re.search(r'\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b', line, re.IGNORECASE))
+        cols[col_name] = is_non_null
+    return cols
+
+
+def _normalize_col_list(raw_cols: str) -> list[str]:
+    cols: list[str] = []
+    for part in raw_cols.split(','):
+        token = part.strip().strip('"').split()[0].lower() if part.strip() else ''
+        if token:
+            cols.append(token)
+    return cols
+
+
+def _check_sql_file(rel_posix: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    has_rls_context = bool(RLS_CONTEXT_RE.search(text))
+    rls_enabled_tables = {m.group(1).lower() for m in ENABLE_RLS_RE.finditer(text)}
+    table_columns: dict[str, dict[str, bool]] = {}
+
+    for match in CREATE_TABLE_RE.finditer(text):
+        table_name = match.group(1)
+        body = match.group(2)
+        line = _line_for_offset(text, match.start())
+        cols = _parse_table_columns(body)
+        table_columns[table_name.lower()] = cols
+
+        if has_rls_context and PII_COL_RE.search(body) and table_name.lower() not in rls_enabled_tables:
+            findings.append(
+                Finding(
+                    rule_id='VC_UNSAFE_RLS',
+                    severity='high',
+                    file=rel_posix,
+                    line=line,
+                    summary=f'Table "{table_name}" stores sensitive columns in an RLS schema without ENABLE ROW LEVEL SECURITY.',
+                    fix_prompt=(
+                        f'Add "ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;" and explicit per-user policies '
+                        f'for "{table_name}" in {rel_posix}:{line}.'
+                    ),
+                )
+            )
+
+        if INLINE_IDEMPOTENCY_UNIQUE_RE.search(body):
+            findings.append(
+                Finding(
+                    rule_id='VC_DB_PROD_TRAP',
+                    severity='high',
+                    file=rel_posix,
+                    line=line,
+                    summary=f'Global UNIQUE(idempotency_key) on "{table_name}" collides across different users/tenants.',
+                    fix_prompt=(
+                        f'Replace inline UNIQUE on idempotency_key in "{table_name}" ({rel_posix}:{line}) '
+                        'with a tenant/user-scoped composite key such as UNIQUE (user_id, idempotency_key).'
+                    ),
+                )
+            )
+
+        for u_match in TABLE_UNIQUE_RE.finditer(body):
+            u_cols = _normalize_col_list(u_match.group(1))
+            u_line = _line_for_offset(text, match.start(2) + u_match.start())
+            if 'idempotency_key' in u_cols and not any(c in TENANT_SCOPE_COLS for c in u_cols):
+                findings.append(
+                    Finding(
+                        rule_id='VC_DB_PROD_TRAP',
+                        severity='high',
+                        file=rel_posix,
+                        line=u_line,
+                        summary=f'Global UNIQUE({", ".join(u_cols)}) on "{table_name}" is missing tenant/user scope.',
+                        fix_prompt=(
+                            f'Scope the idempotency unique constraint in "{table_name}" ({rel_posix}:{u_line}) '
+                            'by including user_id or tenant_id.'
+                        ),
+                    )
+                )
+            elif 'NULLS NOT DISTINCT' not in u_match.group(0).upper():
+                nullable = [c for c in u_cols if c in cols and not cols[c]]
+                if nullable:
+                    findings.append(
+                        Finding(
+                            rule_id='VC_DB_PROD_TRAP',
+                            severity='medium',
+                            file=rel_posix,
+                            line=u_line,
+                            summary=(
+                                f'UNIQUE({", ".join(u_cols)}) on "{table_name}" includes nullable column '
+                                f'"{nullable[0]}", which allows duplicate NULL rows in Postgres.'
+                            ),
+                            fix_prompt=(
+                                f'Add NULLS NOT DISTINCT or replace with a partial unique index '
+                                f'WHERE {nullable[0]} IS NOT NULL in {rel_posix}:{u_line}.'
+                            ),
+                        )
+                    )
+
+    for idx_match in UNIQUE_INDEX_RE.finditer(text):
+        table_name = idx_match.group(1).lower()
+        u_cols = _normalize_col_list(idx_match.group(2))
+        tail = idx_match.group(3).upper()
+        u_line = _line_for_offset(text, idx_match.start())
+        if 'idempotency_key' in u_cols and not any(c in TENANT_SCOPE_COLS for c in u_cols):
+            findings.append(
+                Finding(
+                    rule_id='VC_DB_PROD_TRAP',
+                    severity='high',
+                    file=rel_posix,
+                    line=u_line,
+                    summary=f'Global unique index on "{table_name}" ({", ".join(u_cols)}) is missing tenant/user scope.',
+                    fix_prompt=(
+                        f'Include user_id or tenant_id in the unique index on "{table_name}" at {rel_posix}:{u_line}.'
+                    ),
+                )
+            )
+        elif 'NULLS NOT DISTINCT' not in tail and 'WHERE' not in tail:
+            cols = table_columns.get(table_name, {})
+            nullable = [c for c in u_cols if c in cols and not cols[c]]
+            if nullable:
+                findings.append(
+                    Finding(
+                        rule_id='VC_DB_PROD_TRAP',
+                        severity='medium',
+                        file=rel_posix,
+                        line=u_line,
+                        summary=(
+                            f'Unique index on "{table_name}" ({", ".join(u_cols)}) includes nullable column '
+                            f'"{nullable[0]}" without NULLS NOT DISTINCT or WHERE ... IS NOT NULL.'
+                        ),
+                        fix_prompt=(
+                            f'Add NULLS NOT DISTINCT or a WHERE {nullable[0]} IS NOT NULL clause '
+                            f'to the unique index at {rel_posix}:{u_line}.'
+                        ),
+                    )
+                )
+
+    if has_rls_context:
+        for p_match in POLICY_USING_TRUE_RE.finditer(text):
+            line = _line_for_offset(text, p_match.start())
+            findings.append(
+                Finding(
+                    rule_id='VC_UNSAFE_RLS',
+                    severity='critical',
+                    file=rel_posix,
+                    line=line,
+                    summary='RLS policy uses USING (true), allowing any authenticated/anonymous caller to read all rows.',
+                    fix_prompt=(
+                        f'Replace USING (true) at {rel_posix}:{line} with an ownership or role check '
+                        '(e.g. USING (auth.uid() = user_id)).'
+                    ),
+                )
+            )
+        for v_match in CREATE_VIEW_RE.finditer(text):
+            view_name = v_match.group(1)
+            options = v_match.group(2)
+            if not SECURITY_INVOKER_RE.search(options):
+                line = _line_for_offset(text, v_match.start())
+                findings.append(
+                    Finding(
+                        rule_id='VC_UNSAFE_RLS',
+                        severity='high',
+                        file=rel_posix,
+                        line=line,
+                        summary=f'View "{view_name}" in an RLS schema is missing WITH (security_invoker = true) and bypasses caller RLS.',
+                        fix_prompt=(
+                            f'Add WITH (security_invoker = true) to CREATE VIEW {view_name} at {rel_posix}:{line} '
+                            'so the view enforces the querying user\'s RLS policies.'
+                        ),
+                    )
+                )
+
+    return findings
+
+
+def _check_error_leak(rel_posix: str, suffix: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    if suffix in JS_ERROR_EXTS and '.stack' in text:
+        for match in JS_RESPONSE_STACK_RE.finditer(text):
+            line = _line_for_offset(text, match.start())
+            findings.append(
+                Finding(
+                    rule_id='VC_ERROR_LEAK',
+                    severity='high',
+                    file=rel_posix,
+                    line=line,
+                    summary='API error handler returns raw error.stack to the client, exposing internal file paths and implementation.',
+                    fix_prompt=(
+                        f'Log the stack trace server-side at {rel_posix}:{line} and return a safe generic error '
+                        'message and request ID to the HTTP response.'
+                    ),
+                )
+            )
+    elif suffix == '.py' and 'traceback' in text:
+        for match in PY_RESPONSE_TRACEBACK_RE.finditer(text):
+            line = _line_for_offset(text, match.start())
+            findings.append(
+                Finding(
+                    rule_id='VC_ERROR_LEAK',
+                    severity='high',
+                    file=rel_posix,
+                    line=line,
+                    summary='Python HTTP response returns traceback.format_exc()/format_exception(), leaking server internals.',
+                    fix_prompt=(
+                        f'Log the traceback with logger.exception() at {rel_posix}:{line} and return a safe '
+                        'generic error detail to the client.'
+                    ),
+                )
+            )
+    return findings
+
+
+def _check_localhost_lines(rel_posix: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    if 'localhost' not in text.lower() and '127.0.0.1' not in text:
+        return findings
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith(('#', '//')):
+            continue
+        if LOCALHOST_URL_RE.search(line):
+            findings.append(
+                Finding(
+                    rule_id='VC_DEPLOY_BLINDSPOT',
+                    severity='high',
+                    file=rel_posix,
+                    line=idx,
+                    summary='Hardcoded localhost / 127.0.0.1 URL found in production deployment configuration.',
+                    fix_prompt=(
+                        f'Replace the hardcoded localhost URL at {rel_posix}:{idx} with an environment variable '
+                        'or production service URL.'
+                    ),
+                )
+            )
+    return findings
+
+
+def _check_deploy_file(rel_posix: str, name: str, text: str, file_path: Path, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    if name.startswith(('vite.config.', 'nuxt.config.')) and 'sourcemap' in text:
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if line.strip().startswith('//'):
+                continue
+            if SOURCEMAP_TRUE_RE.search(line):
+                findings.append(
+                    Finding(
+                        rule_id='VC_DEPLOY_BLINDSPOT',
+                        severity='medium',
+                        file=rel_posix,
+                        line=idx,
+                        summary='Production sourcemap: true exposes original unminified source code in deployed static assets.',
+                        fix_prompt=(
+                            f'Set sourcemap to false or "hidden" in {rel_posix}:{idx} so source maps are not '
+                            'publicly served to end users.'
+                        ),
+                    )
+                )
+
+    if name.startswith('next.config.') and 'productionBrowserSourceMaps' in text:
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if line.strip().startswith('//'):
+                continue
+            if NEXT_SOURCEMAP_TRUE_RE.search(line):
+                findings.append(
+                    Finding(
+                        rule_id='VC_DEPLOY_BLINDSPOT',
+                        severity='medium',
+                        file=rel_posix,
+                        line=idx,
+                        summary='productionBrowserSourceMaps: true exposes original client source code in production.',
+                        fix_prompt=(
+                            f'Disable productionBrowserSourceMaps (or remove it) in {rel_posix}:{idx} before deploying.'
+                        ),
+                    )
+                )
+
+    if name in {'vercel.json', 'wrangler.toml'}:
+        findings.extend(_check_localhost_lines(rel_posix, text))
+
+    if _is_dockerfile(name):
+        match = DOCKER_COPY_DOT_RE.search(text)
+        if match:
+            line = _line_for_offset(text, match.start())
+            dockerignore = file_path.parent / '.dockerignore'
+            if not dockerignore.is_file():
+                dockerignore = root / '.dockerignore'
+            if not dockerignore.is_file():
+                findings.append(
+                    Finding(
+                        rule_id='VC_DEPLOY_BLINDSPOT',
+                        severity='high',
+                        file=rel_posix,
+                        line=line,
+                        summary='Dockerfile copies the entire workspace (COPY/ADD .) without a .dockerignore, risking .env and .git leaks into the image.',
+                        fix_prompt=(
+                            f'Create a .dockerignore alongside {rel_posix} that excludes at least .env*, .git, and node_modules/.venv.'
+                        ),
+                    )
+                )
+            else:
+                ignore_lines = {
+                    raw.strip().lstrip('/').rstrip('/')
+                    for raw in dockerignore.read_text(encoding='utf-8', errors='replace').splitlines()
+                    if raw.strip() and not raw.strip().startswith('#')
+                }
+                has_env = any(p == '.env' or p.startswith('.env') for p in ignore_lines)
+                has_git = '.git' in ignore_lines
+                if not (has_env and has_git):
+                    missing = [item for item, ok in (('.env', has_env), ('.git', has_git)) if not ok]
+                    findings.append(
+                        Finding(
+                            rule_id='VC_DEPLOY_BLINDSPOT',
+                            severity='high',
+                            file=rel_posix,
+                            line=line,
+                            summary=f'Dockerfile copies workspace (COPY/ADD .), but .dockerignore is missing {", ".join(missing)}.',
+                            fix_prompt=(
+                                f'Add {", ".join(missing)} to .dockerignore so {rel_posix}:{line} does not bake secrets or git history into the image.'
+                            ),
+                        )
+                    )
+
+    return findings
+
+
+def _scan_single_file(
+    file_path: Path,
+    root: Path,
+    gitignore_patterns: list[str],
+    tracked_files: set[str],
+) -> tuple[bool, list[Finding]]:
+    name = file_path.name
+    suffix = file_path.suffix.lower()
+    is_env = _is_env_file(name) and not _is_env_template(name)
+    is_client = suffix in CLIENT_CODE_EXTS
+    is_sql = suffix in SQL_EXTS
+    is_err_src = suffix in JS_ERROR_EXTS or suffix == '.py'
+    is_deploy = name in DEPLOY_CONFIG_NAMES or _is_dockerfile(name)
+
+    if not (is_env or is_client or is_sql or is_err_src or is_deploy):
+        return False, []
+
+    try:
+        text = file_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False, []
+
+    rel_posix = file_path.relative_to(root).as_posix()
+    findings: list[Finding] = []
+    if is_env:
+        findings.extend(_check_env_file(rel_posix, name, text, gitignore_patterns, tracked_files))
+    if is_client:
+        findings.extend(_check_client_code(rel_posix, name, text))
+    if is_sql:
+        findings.extend(_check_sql_file(rel_posix, text))
+    if is_err_src:
+        findings.extend(_check_error_leak(rel_posix, suffix, text))
+    if is_deploy:
+        findings.extend(_check_deploy_file(rel_posix, name, text, file_path, root))
+
+    return True, findings
+
+
+def scan_project(target: Path, *, include_tests: bool = False) -> ScanReport:
+    if not target.exists():
+        raise FileNotFoundError(f'Target not found: {target}')
+
+    root = target.parent if target.is_file() else target
+    gitignore_patterns = _load_gitignore_patterns(root)
+    tracked_files = _get_git_tracked_files(root)
+    findings: list[Finding] = []
+    scanned_files = 0
+
+    if target.is_file():
+        counted, file_findings = _scan_single_file(target, root, gitignore_patterns, tracked_files)
+        return ScanReport(
+            target=target.as_posix(),
+            scanned_files=1 if counted else 0,
+            findings=file_findings,
+        )
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
+        ]
+        current_dir = Path(dirpath)
+        for filename in sorted(filenames):
+            counted, file_findings = _scan_single_file(
+                current_dir / filename,
+                root,
+                gitignore_patterns,
+                tracked_files,
+            )
+            if counted:
+                scanned_files += 1
+                findings.extend(file_findings)
+
+    return ScanReport(
+        target=root.as_posix(),
+        scanned_files=scanned_files,
+        findings=findings,
+    )
