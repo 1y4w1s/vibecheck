@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from vibecheck import __version__
-from vibecheck.checks import ScanReport, scan_project
+from vibecheck.checks import ScanReport, resolve_guard_root, scan_project
 from vibecheck.report import write_html_report
 
 
@@ -91,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 2
 
-    root = target.parent if target.is_file() else target
+    root = resolve_guard_root(target)
     guard_results = _run_configured_guards(root, scan_result.project_guards) if args.run_guards else []
     all_passed = scan_result.passed and all(item['passed'] for item in guard_results)
 

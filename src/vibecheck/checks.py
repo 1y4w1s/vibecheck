@@ -697,8 +697,17 @@ _NODE_MANIFEST_PATHS = ('package.json', 'desktop/package.json', 'frontend/packag
 _POLICY_FILES = ('AGENTS.md', 'CLAUDE.md')
 
 
+def resolve_guard_root(root: Path) -> Path:
+    start = (root.parent if root.is_file() else root).resolve()
+    for candidate in (start, *start.parents):
+        if (candidate / '.git').exists():
+            return candidate
+    return start
+
+
 def detect_project_guards(root: Path) -> list[dict[str, str]]:
     guards: list[dict[str, str]] = []
+    root = resolve_guard_root(root)
     if not root.is_dir():
         return guards
 

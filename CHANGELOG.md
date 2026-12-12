@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [Unreleased]
+
+### Added
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `ruff check src tests` and `pytest` on Python 3.10 and 3.12.
+- Deterministic `[tool.ruff]` configuration in `pyproject.toml`.
+
+### Fixed
+- Resolve `.git` repository root via `resolve_guard_root` when scanning subdirectories so `project_guards` are detected consistently.
+
+## [0.2.0] - 2026-12-12
+
+### Added
+- `detect_project_guards` to discover Node, Python, Rust, CI, pre-commit, policy files, and `.dev-skills.json` guards.
+- `--profile fast|strict` (with `.claude/settings.local.json` exposure check under `strict`) and `--run-guards` CLI options.
+- Deep-water production checks (`VC_DB_PROD_TRAP`, `VC_DEPLOY_BLINDSPOT`) and HTML report generation (`report.py`).

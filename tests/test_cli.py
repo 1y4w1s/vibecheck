@@ -49,3 +49,17 @@ def test_cli_strict_profile_flags_unignored_claude_local_settings(tmp_path: Path
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is False
     assert any(".claude/settings.local.json" in item["file"] for item in payload["findings"])
+
+
+def test_cli_resolves_project_guards_from_git_root_on_subdir(tmp_path: Path, capsys) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "AGENTS.md").write_text("# Policy\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    subdir = tmp_path / "backend" / "app"
+    subdir.mkdir(parents=True)
+
+    exit_code = cli.main([str(subdir), "--format", "json", "--no-html"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    guard_names = {item["name"] for item in payload["project_guards"]}
+    assert {"pytest", "policy:AGENTS.md"}.issubset(guard_names)
