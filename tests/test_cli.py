@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from vibecheck import cli
@@ -19,3 +20,32 @@ def test_cli_returns_exit_2_on_missing_target(tmp_path: Path, capsys) -> None:
     exit_code = cli.main([str(missing)])
     assert exit_code == 2
     assert "Target not found" in capsys.readouterr().err
+
+
+def test_cli_detects_and_runs_project_guards(tmp_path: Path, capsys) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": "vite build"}}), encoding="utf-8")
+    (tmp_path / ".dev-skills.json").write_text(
+        json.dumps({"project_guards": [{"name": "py-ver", "command": f'"{sys.executable}" --version'}]}),
+        encoding="utf-8",
+    )
+    exit_code = cli.main([str(tmp_path), "--format", "json", "--profile", "strict", "--run-guards"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["profile"] == "strict"
+    assert payload["passed"] is True
+    guard_names = {item["name"] for item in payload["project_guards"]}
+    assert {"build", "py-ver"}.issubset(guard_names)
+    assert len(payload["guard_results"]) == 1
+    assert payload["guard_results"][0]["name"] == "py-ver"
+    assert payload["guard_results"][0]["passed"] is True
+
+
+def test_cli_strict_profile_flags_unignored_claude_local_settings(tmp_path: Path, capsys) -> None:
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.local.json").write_text("{}", encoding="utf-8")
+    exit_code = cli.main([str(tmp_path), "--format", "json", "--profile", "strict"])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert any(".claude/settings.local.json" in item["file"] for item in payload["findings"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import subprocess
@@ -147,6 +148,8 @@ class ScanReport:
     target: str
     scanned_files: int
     findings: list[Finding] = field(default_factory=list)
+    profile: str = 'fast'
+    project_guards: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -177,7 +180,7 @@ def _load_gitignore_patterns(root: Path) -> list[str]:
     patterns: list[str] = []
     for raw in gitignore.read_text(encoding='utf-8', errors='replace').splitlines():
         line = raw.strip()
-        if not line or line.startswith('#') or line.startswith('!'):
+        if not line or line.startswith(('#', '!')):
             continue
         patterns.append(line.lstrip('/'))
     return patterns
@@ -689,13 +692,128 @@ def _scan_single_file(
     return True, findings
 
 
-def scan_project(target: Path, *, include_tests: bool = False) -> ScanReport:
+_NODE_GUARD_SCRIPTS = ('build', 'typecheck', 'check', 'lint', 'test', 'test:unit', 'test:e2e', 'verify')
+_NODE_MANIFEST_PATHS = ('package.json', 'desktop/package.json', 'frontend/package.json', 'web/package.json')
+_POLICY_FILES = ('AGENTS.md', 'CLAUDE.md')
+
+
+def detect_project_guards(root: Path) -> list[dict[str, str]]:
+    guards: list[dict[str, str]] = []
+    if not root.is_dir():
+        return guards
+
+    for rel in _NODE_MANIFEST_PATHS:
+        pkg_path = root / rel
+        if not pkg_path.is_file():
+            continue
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding='utf-8-sig', errors='replace'))
+        except (OSError, ValueError):
+            continue
+        scripts = pkg.get('scripts')
+        if not isinstance(scripts, dict):
+            continue
+        prefix = Path(rel).parent.as_posix()
+        for key in _NODE_GUARD_SCRIPTS:
+            if key not in scripts:
+                continue
+            cmd = f'npm run {key}' if prefix == '.' else f'npm --prefix {prefix} run {key}'
+            name = key if prefix == '.' else f'{prefix}:{key}'
+            guards.append({'name': name, 'command': cmd, 'source': rel, 'kind': 'node'})
+
+    pyproject = root / 'pyproject.toml'
+    py_text = ''
+    if pyproject.is_file():
+        try:
+            py_text = pyproject.read_text(encoding='utf-8-sig', errors='replace')
+        except OSError:
+            py_text = ''
+    if '[tool.ruff]' in py_text or (root / 'ruff.toml').is_file() or (root / '.ruff.toml').is_file():
+        guards.append({'name': 'ruff', 'command': 'ruff check .', 'source': 'pyproject.toml' if '[tool.ruff]' in py_text else 'ruff.toml', 'kind': 'python'})
+    if '[tool.pytest' in py_text or (root / 'pytest.ini').is_file():
+        src_name = 'pyproject.toml' if '[tool.pytest' in py_text else 'pytest.ini'
+        guards.append({'name': 'pytest', 'command': 'python -m pytest -q', 'source': src_name, 'kind': 'python'})
+    if '[tool.mypy]' in py_text or (root / 'mypy.ini').is_file():
+        src_name = 'pyproject.toml' if '[tool.mypy]' in py_text else 'mypy.ini'
+        guards.append({'name': 'mypy', 'command': 'mypy .', 'source': src_name, 'kind': 'python'})
+
+    if (root / 'Cargo.toml').is_file():
+        guards.append({'name': 'cargo-check', 'command': 'cargo check', 'source': 'Cargo.toml', 'kind': 'rust'})
+        guards.append({'name': 'cargo-test', 'command': 'cargo test', 'source': 'Cargo.toml', 'kind': 'rust'})
+
+    wf_dir = root / '.github' / 'workflows'
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.iterdir()):
+            if wf.suffix.lower() in {'.yml', '.yaml'} and wf.is_file():
+                rel_wf = wf.relative_to(root).as_posix()
+                guards.append({'name': f'ci:{wf.stem}', 'command': '', 'source': rel_wf, 'kind': 'ci'})
+
+    if (root / '.pre-commit-config.yaml').is_file():
+        guards.append({'name': 'pre-commit', 'command': 'pre-commit run --all-files', 'source': '.pre-commit-config.yaml', 'kind': 'hook'})
+
+    for policy_name in _POLICY_FILES:
+        if (root / policy_name).is_file():
+            guards.append({'name': f'policy:{policy_name}', 'command': '', 'source': policy_name, 'kind': 'policy'})
+
+    ds_cfg = root / '.dev-skills.json'
+    if ds_cfg.is_file():
+        try:
+            parsed = json.loads(ds_cfg.read_text(encoding='utf-8-sig', errors='replace'))
+        except (OSError, ValueError):
+            parsed = {}
+        if isinstance(parsed, dict):
+            raw_guards = parsed.get('project_guards')
+            if isinstance(raw_guards, list):
+                for idx, entry in enumerate(raw_guards, start=1):
+                    if isinstance(entry, str) and entry.strip():
+                        guards.append({'name': f'guard-{idx}', 'command': entry.strip(), 'source': '.dev-skills.json', 'kind': 'dev-skills'})
+                    elif isinstance(entry, dict) and isinstance(entry.get('command'), str) and entry['command'].strip():
+                        g_name = str(entry.get('name') or f'guard-{idx}')
+                        guards.append({'name': g_name, 'command': entry['command'].strip(), 'source': '.dev-skills.json', 'kind': 'dev-skills'})
+
+    return guards
+
+
+def _check_strict_local_settings(
+    root: Path,
+    gitignore_patterns: list[str],
+    tracked_files: set[str],
+) -> list[Finding]:
+    local_settings = root / '.claude' / 'settings.local.json'
+    if not local_settings.is_file():
+        return []
+    rel_posix = '.claude/settings.local.json'
+    is_tracked = rel_posix in tracked_files
+    is_ignored = _is_ignored_by_gitignore(rel_posix, 'settings.local.json', gitignore_patterns) or _is_ignored_by_gitignore('.claude', '.claude', gitignore_patterns)
+    if not is_tracked and is_ignored:
+        return []
+    reason = 'already tracked by git' if is_tracked else 'not ignored by .gitignore'
+    return [
+        Finding(
+            rule_id='VC_ENV_NOT_IGNORED',
+            severity='high',
+            file=rel_posix,
+            line=1,
+            summary=f'Local agent settings {rel_posix} is {reason} and may leak machine-local hooks or permissions.',
+            fix_prompt=(
+                f'Add "{rel_posix}" to .gitignore'
+                + (f' and run "git rm --cached {rel_posix}"' if is_tracked else '')
+                + ' so local Claude settings are never committed.'
+            ),
+        )
+    ]
+
+
+def scan_project(target: Path, *, include_tests: bool = False, profile: str = 'fast') -> ScanReport:
+    if profile not in {'fast', 'strict'}:
+        raise ValueError(f'Unsupported profile: {profile}')
     if not target.exists():
         raise FileNotFoundError(f'Target not found: {target}')
 
     root = target.parent if target.is_file() else target
     gitignore_patterns = _load_gitignore_patterns(root)
     tracked_files = _get_git_tracked_files(root)
+    project_guards = detect_project_guards(root)
     findings: list[Finding] = []
     scanned_files = 0
 
@@ -705,6 +823,8 @@ def scan_project(target: Path, *, include_tests: bool = False) -> ScanReport:
             target=target.as_posix(),
             scanned_files=1 if counted else 0,
             findings=file_findings,
+            profile=profile,
+            project_guards=project_guards,
         )
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -725,8 +845,13 @@ def scan_project(target: Path, *, include_tests: bool = False) -> ScanReport:
                 scanned_files += 1
                 findings.extend(file_findings)
 
+    if profile == 'strict':
+        findings.extend(_check_strict_local_settings(root, gitignore_patterns, tracked_files))
+
     return ScanReport(
         target=root.as_posix(),
         scanned_files=scanned_files,
         findings=findings,
+        profile=profile,
+        project_guards=project_guards,
     )

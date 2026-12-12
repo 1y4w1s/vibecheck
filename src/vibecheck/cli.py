@@ -2,17 +2,67 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from vibecheck import __version__
-from vibecheck.checks import Finding, ScanReport, scan_project
+from vibecheck.checks import ScanReport, scan_project
 from vibecheck.report import write_html_report
 
 
-def scan_path(target: Path, *, include_tests: bool = False) -> ScanReport:
-    return scan_project(target, include_tests=include_tests)
+def scan_path(target: Path, *, include_tests: bool = False, profile: str = 'fast') -> ScanReport:
+    return scan_project(target, include_tests=include_tests, profile=profile)
+
+
+def _run_configured_guards(root: Path, project_guards: list[dict[str, str]]) -> list[dict[str, Any]]:
+    import shlex
+    import shutil
+
+    results: list[dict[str, Any]] = []
+    for guard in project_guards:
+        if guard.get('kind') != 'dev-skills':
+            continue
+        cmd = guard.get('command', '').strip()
+        if not cmd:
+            continue
+        argv = shlex.split(cmd)
+        if not argv:
+            continue
+        resolved = shutil.which(argv[0])
+        if resolved:
+            argv[0] = resolved
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            results.append(
+                {
+                    'name': guard.get('name', cmd),
+                    'command': cmd,
+                    'passed': proc.returncode == 0,
+                    'exit_code': proc.returncode,
+                    'output_tail': (proc.stdout + '\n' + proc.stderr).strip()[-400:],
+                }
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            results.append(
+                {
+                    'name': guard.get('name', cmd),
+                    'command': cmd,
+                    'passed': False,
+                    'exit_code': 1,
+                    'output_tail': str(exc),
+                }
+            )
+    return results
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,8 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('target', nargs='?', default='.', help='Project directory or file to scan.')
     parser.add_argument('--format', choices=('text', 'json'), default='text', help='Output format.')
+    parser.add_argument('--profile', choices=('fast', 'strict'), default='fast', help='Scan profile.')
     parser.add_argument('--report', default='vibecheck-report.html', help='HTML report output path.')
     parser.add_argument('--include-tests', action='store_true', help='Include tests/test/__tests__ directories in scan.')
+    parser.add_argument('--run-guards', action='store_true', help='Run project_guards configured in .dev-skills.json.')
     parser.add_argument('--no-html', action='store_true', help='Skip writing the HTML report file.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     return parser
@@ -34,29 +86,42 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     target = Path(args.target)
     try:
-        scan_result = scan_path(target, include_tests=args.include_tests)
+        scan_result = scan_path(target, include_tests=args.include_tests, profile=args.profile)
     except FileNotFoundError as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 2
 
+    root = target.parent if target.is_file() else target
+    guard_results = _run_configured_guards(root, scan_result.project_guards) if args.run_guards else []
+    all_passed = scan_result.passed and all(item['passed'] for item in guard_results)
+
     if args.format == 'json':
         payload = {
             'target': scan_result.target,
+            'profile': scan_result.profile,
             'scanned_files': scan_result.scanned_files,
-            'passed': scan_result.passed,
+            'passed': all_passed,
             'findings': [asdict(item) for item in scan_result.findings],
+            'project_guards': scan_result.project_guards,
+            'guard_results': guard_results,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        status = 'PASS' if scan_result.passed else f'FAIL ({len(scan_result.findings)} issue(s))'
-        print(f'[vibecheck] {status} — scanned {scan_result.scanned_files} file(s) in {scan_result.target}')
+        status = 'PASS' if all_passed else f'FAIL ({len(scan_result.findings)} issue(s))'
+        print(
+            f'[vibecheck] {status} ({scan_result.profile}) — scanned {scan_result.scanned_files} file(s) '
+            f'in {scan_result.target}; detected {len(scan_result.project_guards)} project guard(s)'
+        )
         for item in scan_result.findings:
             print(f'  - {item.file}:{item.line} [{item.rule_id}] {item.summary}')
+        for g in guard_results:
+            g_status = 'PASS' if g['passed'] else f"FAIL (exit {g['exit_code']})"
+            print(f"  - guard {g['name']} [{g_status}]: {g['command']}")
         if not args.no_html:
             report_path = write_html_report(scan_result, Path(args.report))
             print(f'[vibecheck] Report written: {report_path}')
 
-    return 0 if scan_result.passed else 1
+    return 0 if all_passed else 1
 
 
 if __name__ == '__main__':
