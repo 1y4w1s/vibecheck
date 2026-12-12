@@ -13,8 +13,14 @@ from vibecheck.checks import ScanReport, resolve_guard_root, scan_project
 from vibecheck.report import write_html_report
 
 
-def scan_path(target: Path, *, include_tests: bool = False, profile: str = 'fast') -> ScanReport:
-    return scan_project(target, include_tests=include_tests, profile=profile)
+def scan_path(
+    target: Path,
+    *,
+    include_tests: bool = False,
+    profile: str = 'fast',
+    changed_only: bool = False,
+) -> ScanReport:
+    return scan_project(target, include_tests=include_tests, profile=profile, changed_only=changed_only)
 
 
 def _run_configured_guards(root: Path, project_guards: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -75,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--profile', choices=('fast', 'strict'), default='fast', help='Scan profile.')
     parser.add_argument('--report', default='vibecheck-report.html', help='HTML report output path.')
     parser.add_argument('--include-tests', action='store_true', help='Include tests/test/__tests__ directories in scan.')
+    parser.add_argument('--changed', action='store_true', help='Scan only modified, staged, or untracked git files.')
     parser.add_argument('--run-guards', action='store_true', help='Run project_guards configured in .dev-skills.json.')
     parser.add_argument('--no-html', action='store_true', help='Skip writing the HTML report file.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -86,7 +93,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     target = Path(args.target)
     try:
-        scan_result = scan_path(target, include_tests=args.include_tests, profile=args.profile)
+        scan_result = scan_path(
+            target,
+            include_tests=args.include_tests,
+            profile=args.profile,
+            changed_only=args.changed,
+        )
     except FileNotFoundError as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 2

@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `--changed` incremental scan mode in CLI and `scan_project` to scan only modified, staged, or untracked git files while preserving root `project_guards` detection.
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `ruff check src tests` and `pytest` on Python 3.10 and 3.12.
 - Deterministic `[tool.ruff]` configuration in `pyproject.toml`.
 

@@ -697,6 +697,41 @@ _NODE_MANIFEST_PATHS = ('package.json', 'desktop/package.json', 'frontend/packag
 _POLICY_FILES = ('AGENTS.md', 'CLAUDE.md')
 
 
+def _get_git_changed_files(git_root: Path) -> set[Path] | None:
+    if not (git_root / '.git').exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ['git', 'status', '--porcelain', '-z', '--untracked-files=all'],
+            cwd=str(git_root),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    changed: set[Path] = set()
+    entries = proc.stdout.split(b'\0')
+    idx = 0
+    while idx < len(entries):
+        raw = entries[idx]
+        idx += 1
+        if len(raw) < 4:
+            continue
+        status = raw[:2].decode('utf-8', errors='replace')
+        rel = raw[3:].decode('utf-8', errors='replace')
+        if status[0] in {'R', 'C'} and idx < len(entries):
+            idx += 1
+        if 'D' in status:
+            continue
+        candidate = (git_root / rel).resolve()
+        if candidate.is_file():
+            changed.add(candidate)
+    return changed
+
+
 def resolve_guard_root(root: Path) -> Path:
     start = (root.parent if root.is_file() else root).resolve()
     for candidate in (start, *start.parents):
@@ -813,7 +848,13 @@ def _check_strict_local_settings(
     ]
 
 
-def scan_project(target: Path, *, include_tests: bool = False, profile: str = 'fast') -> ScanReport:
+def scan_project(
+    target: Path,
+    *,
+    include_tests: bool = False,
+    profile: str = 'fast',
+    changed_only: bool = False,
+) -> ScanReport:
     if profile not in {'fast', 'strict'}:
         raise ValueError(f'Unsupported profile: {profile}')
     if not target.exists():
@@ -836,23 +877,43 @@ def scan_project(target: Path, *, include_tests: bool = False, profile: str = 'f
             project_guards=project_guards,
         )
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
-        ]
-        current_dir = Path(dirpath)
-        for filename in sorted(filenames):
+    changed_files = _get_git_changed_files(resolve_guard_root(root)) if changed_only else None
+    if changed_files is not None:
+        resolved_root = root.resolve()
+        for candidate in sorted(changed_files):
+            try:
+                rel_parts = candidate.relative_to(resolved_root).parts
+            except ValueError:
+                continue
+            if any(part in SKIP_DIRS or (not include_tests and part in TEST_DIRS) for part in rel_parts[:-1]):
+                continue
             counted, file_findings = _scan_single_file(
-                current_dir / filename,
-                root,
+                candidate,
+                resolved_root,
                 gitignore_patterns,
                 tracked_files,
             )
             if counted:
                 scanned_files += 1
                 findings.extend(file_findings)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
+            ]
+            current_dir = Path(dirpath)
+            for filename in sorted(filenames):
+                counted, file_findings = _scan_single_file(
+                    current_dir / filename,
+                    root,
+                    gitignore_patterns,
+                    tracked_files,
+                )
+                if counted:
+                    scanned_files += 1
+                    findings.extend(file_findings)
 
     if profile == 'strict':
         findings.extend(_check_strict_local_settings(root, gitignore_patterns, tracked_files))

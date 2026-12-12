@@ -63,3 +63,23 @@ def test_cli_resolves_project_guards_from_git_root_on_subdir(tmp_path: Path, cap
     payload = json.loads(capsys.readouterr().out)
     guard_names = {item["name"] for item in payload["project_guards"]}
     assert {"pytest", "policy:AGENTS.md"}.issubset(guard_names)
+
+
+def test_cli_changed_only_scans_only_dirty_and_untracked_files(tmp_path: Path, capsys) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "AGENTS.md").write_text("# Policy\n", encoding="utf-8")
+    (tmp_path / "committed.ts").write_text("res.status(500).json({ error: err.stack });\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "dirty.py").write_text("x = 1\n", encoding="utf-8")
+    exit_code = cli.main([str(tmp_path), "--changed", "--format", "json", "--no-html"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["scanned_files"] == 1
+    assert payload["findings"] == []
+    assert any(item["name"] == "policy:AGENTS.md" for item in payload["project_guards"])
