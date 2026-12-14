@@ -807,6 +807,44 @@ def resolve_guard_root(root: Path) -> Path:
     return start
 
 
+_CI_LINT_RE = re.compile(
+    r'^(?:'
+    r'(?:python(?:3)?\s+-m\s+)?ruff\s+(?:check|format\s+--check)\b'
+    r'|(?:python(?:3)?\s+-m\s+)?mypy\b'
+    r'|(?:npx\s+)?(?:eslint|tsc\s+--noEmit)\b'
+    r'|(?:npm|pnpm)\s+(?:--prefix\s+\S+\s+)?run\s+(?:check|lint|typecheck)(?::\S+)?\b'
+    r'|cargo\s+(?:check|clippy)\b'
+    r'|bash\s+-n\b'
+    r')'
+)
+
+
+def _extract_ci_lint_commands(wf_text: str) -> list[str]:
+    cmds: list[str] = []
+    seen: set[str] = set()
+    for raw in wf_text.splitlines():
+        m = re.match(r'^\s*(?:-\s*)?run\s*:\s*(.+?)\s*$', raw)
+        if not m:
+            continue
+        cmd = m.group(1).strip()
+        if not cmd or cmd in {'|', '>', '|-', '>-'}:
+            continue
+        if len(cmd) >= 2 and cmd[0] == cmd[-1] and cmd[0] in ('"', "'"):
+            cmd = cmd[1:-1].strip()
+        if any(tok in cmd for tok in ('${{', '$', '&&', '||', ';', '|', '>', '<', '`')):
+            continue
+        is_py_gate = bool(
+            re.match(r'^python(?:3)?\s+\S+\.py\b', cmd)
+            and any(flag in cmd.split() for flag in ('--doctor', '--ci'))
+        )
+        if not (_CI_LINT_RE.match(cmd) or is_py_gate):
+            continue
+        if cmd not in seen:
+            seen.add(cmd)
+            cmds.append(cmd)
+    return cmds
+
+
 def detect_project_guards(root: Path) -> list[dict[str, str]]:
     guards: list[dict[str, str]] = []
     root = resolve_guard_root(root)
@@ -857,7 +895,23 @@ def detect_project_guards(root: Path) -> list[dict[str, str]]:
         for wf in sorted(wf_dir.iterdir()):
             if wf.suffix.lower() in {'.yml', '.yaml'} and wf.is_file():
                 rel_wf = wf.relative_to(root).as_posix()
-                guards.append({'name': f'ci:{wf.stem}', 'command': '', 'source': rel_wf, 'kind': 'ci'})
+                guards.append(
+                    {'name': f'ci:{wf.stem}', 'command': '', 'source': rel_wf, 'kind': 'ci'}
+                )
+                try:
+                    wf_text = wf.read_text(encoding='utf-8-sig', errors='replace')
+                except OSError:
+                    wf_text = ''
+                lint_cmds = _extract_ci_lint_commands(wf_text)
+                for idx, cmd in enumerate(lint_cmds, start=1):
+                    g_name = (
+                        f'ci-lint:{wf.stem}'
+                        if len(lint_cmds) == 1
+                        else f'ci-lint:{wf.stem}:{idx}'
+                    )
+                    guards.append(
+                        {'name': g_name, 'command': cmd, 'source': rel_wf, 'kind': 'ci-lint'}
+                    )
 
     if (root / '.pre-commit-config.yaml').is_file():
         guards.append({'name': 'pre-commit', 'command': 'pre-commit run --all-files', 'source': '.pre-commit-config.yaml', 'kind': 'hook'})

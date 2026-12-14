@@ -158,3 +158,27 @@ def test_cli_base_works_in_monorepo_subdirectory(tmp_path: Path, capsys) -> None
     payload = json.loads(capsys.readouterr().out)
     assert payload['scanned_files'] == 1
     assert payload['findings'] == []
+
+
+def test_cli_extracts_safe_ci_lint_commands_from_workflow(tmp_path: Path, capsys) -> None:
+    wf_dir = tmp_path / '.github' / 'workflows'
+    wf_dir.mkdir(parents=True)
+    (wf_dir / 'ci.yml').write_text(
+        'jobs:\n'
+        '  test:\n'
+        '    steps:\n'
+        '      - run: pip install -e . pytest ruff\n'
+        '      - run: ruff check src tests\n'
+        '      - run: python scripts/install_skills.py --doctor\n'
+        '      - run: python -m pytest -q\n'
+        '      - run: echo ${{ secrets.TOKEN }}\n',
+        encoding='utf-8',
+    )
+    exit_code = cli.main([str(tmp_path), '--format', 'json', '--no-html'])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    ci_lints = [g for g in payload['project_guards'] if g.get('kind') == 'ci-lint']
+    assert [g['command'] for g in ci_lints] == [
+        'ruff check src tests',
+        'python scripts/install_skills.py --doctor',
+    ]
