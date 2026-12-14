@@ -7,12 +7,22 @@ Zero-dependency pre-flight scanner for AI-generated and Vibe-coded projects. Cat
 ```bash
 pip install -e .
 vibecheck .
+vibecheck . --changed            # scan modified, staged, and untracked files only
+vibecheck . --base origin/main   # scan committed diff vs base ref (+ untracked)
 ```
 
 Or run directly without installing:
 
 ```bash
 PYTHONPATH=src python -m vibecheck.cli .
+```
+
+## Integration with dev-skills
+
+For pre-commit/PreToolUse hooks, multi-domain static gates, and SARIF/Markdown reporting, pair `vibecheck` with [`dev-skills`](https://github.com/1y4w1s/dev-skills) (`--with-vibecheck` forwards `--diff-base` and deduplicates findings):
+
+```bash
+uvx --from git+https://github.com/1y4w1s/dev-skills deliver-gate check . --diff-base auto --with-vibecheck
 ```
 
 ## Checks (v0.2 Scope)

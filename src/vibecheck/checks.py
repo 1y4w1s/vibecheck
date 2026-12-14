@@ -697,22 +697,89 @@ _NODE_MANIFEST_PATHS = ('package.json', 'desktop/package.json', 'frontend/packag
 _POLICY_FILES = ('AGENTS.md', 'CLAUDE.md')
 
 
-def _get_git_changed_files(git_root: Path) -> set[Path] | None:
+def _resolve_git_root(root: Path) -> Path | None:
+    start = (root.parent if root.is_file() else root).resolve()
+    try:
+        proc = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            cwd=str(start),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for candidate in (start, *start.parents):
+        if (candidate / '.git').exists():
+            return candidate
+    return None
+
+
+def _get_git_changed_files(git_root: Path, diff_base: str | None = None) -> set[Path]:
     if not (git_root / '.git').exists():
-        return None
+        raise RuntimeError(f'Not a git repository: {git_root}')
+    base_spec = (diff_base or '').strip()
+    if base_spec:
+        if base_spec.startswith('-'):
+            raise ValueError(f'Invalid --base git ref: {base_spec}')
+        try:
+            proc = subprocess.run(
+                ['git', 'diff', '--name-only', '-z', '--diff-filter=ACMR', base_spec, '--'],
+                cwd=str(git_root),
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f'git diff failed for base {base_spec}: {exc}') from exc
+        if proc.returncode != 0:
+            err = proc.stderr.decode('utf-8', errors='replace').strip()
+            raise RuntimeError(f'git diff failed for base {base_spec}: {err or proc.returncode}')
+        changed: set[Path] = set()
+        for raw in proc.stdout.split(b'\0'):
+            if not raw:
+                continue
+            rel = raw.decode('utf-8', errors='replace')
+            candidate = (git_root / rel).resolve()
+            if candidate.is_file():
+                changed.add(candidate)
+        if '..' not in base_spec:
+            try:
+                untracked = subprocess.run(
+                    ['git', 'ls-files', '--others', '--exclude-standard', '-z'],
+                    cwd=str(git_root),
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                untracked = None
+            if untracked is not None and untracked.returncode == 0:
+                for raw in untracked.stdout.split(b'\0'):
+                    if not raw:
+                        continue
+                    rel = raw.decode('utf-8', errors='replace')
+                    candidate = (git_root / rel).resolve()
+                    if candidate.is_file():
+                        changed.add(candidate)
+        return changed
     try:
         proc = subprocess.run(
             ['git', 'status', '--porcelain', '-z', '--untracked-files=all'],
             cwd=str(git_root),
             capture_output=True,
-            timeout=5,
+            timeout=15,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f'git status failed: {exc}') from exc
     if proc.returncode != 0:
-        return None
-    changed: set[Path] = set()
+        err = proc.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'git status failed: {err or proc.returncode}')
+    changed = set()
     entries = proc.stdout.split(b'\0')
     idx = 0
     while idx < len(entries):
@@ -854,6 +921,7 @@ def scan_project(
     include_tests: bool = False,
     profile: str = 'fast',
     changed_only: bool = False,
+    diff_base: str | None = None,
 ) -> ScanReport:
     if profile not in {'fast', 'strict'}:
         raise ValueError(f'Unsupported profile: {profile}')
@@ -877,7 +945,16 @@ def scan_project(
             project_guards=project_guards,
         )
 
-    changed_files = _get_git_changed_files(resolve_guard_root(root)) if changed_only else None
+    if diff_base is not None and not diff_base.strip():
+        raise ValueError('--base cannot be empty')
+    use_git_scope = changed_only or bool(diff_base and diff_base.strip())
+    if use_git_scope:
+        git_root = _resolve_git_root(root)
+        if git_root is None:
+            raise RuntimeError(f'Not a git repository: {root}')
+        changed_files: set[Path] | None = _get_git_changed_files(git_root, diff_base=diff_base)
+    else:
+        changed_files = None
     if changed_files is not None:
         resolved_root = root.resolve()
         for candidate in sorted(changed_files):

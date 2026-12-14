@@ -19,8 +19,9 @@ def scan_path(
     include_tests: bool = False,
     profile: str = 'fast',
     changed_only: bool = False,
+    diff_base: str | None = None,
 ) -> ScanReport:
-    return scan_project(target, include_tests=include_tests, profile=profile, changed_only=changed_only)
+    return scan_project(target, include_tests=include_tests, profile=profile, changed_only=changed_only, diff_base=diff_base)
 
 
 def _run_configured_guards(root: Path, project_guards: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -81,7 +82,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--profile', choices=('fast', 'strict'), default='fast', help='Scan profile.')
     parser.add_argument('--report', default='vibecheck-report.html', help='HTML report output path.')
     parser.add_argument('--include-tests', action='store_true', help='Include tests/test/__tests__ directories in scan.')
-    parser.add_argument('--changed', action='store_true', help='Scan only modified, staged, or untracked git files.')
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument('--changed', action='store_true', help='Scan only modified, staged, or untracked git files.')
+    scope_group.add_argument('--base', dest='diff_base', default=None, help='Scan files changed relative to a git ref or range.')
     parser.add_argument('--run-guards', action='store_true', help='Run project_guards configured in .dev-skills.json.')
     parser.add_argument('--no-html', action='store_true', help='Skip writing the HTML report file.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -98,8 +101,9 @@ def main(argv: list[str] | None = None) -> int:
             include_tests=args.include_tests,
             profile=args.profile,
             changed_only=args.changed,
+            diff_base=args.diff_base,
         )
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 2
 

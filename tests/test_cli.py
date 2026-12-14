@@ -83,3 +83,77 @@ def test_cli_changed_only_scans_only_dirty_and_untracked_files(tmp_path: Path, c
     assert payload["scanned_files"] == 1
     assert payload["findings"] == []
     assert any(item["name"] == "policy:AGENTS.md" for item in payload["project_guards"])
+
+
+def test_cli_base_scans_committed_branch_diff_and_untracked(tmp_path: Path, capsys) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "api.ts").write_text("res.status(500).json({ error: err.stack });\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "new_leak.ts").write_text("res.status(500).json({ error: err.stack });\n", encoding="utf-8")
+
+    exit_code = cli.main([str(tmp_path), "--base", "HEAD~1", "--format", "json", "--no-html"])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["scanned_files"] == 2
+    assert len(payload["findings"]) == 2
+
+    exit_range = cli.main([str(tmp_path), "--base", "HEAD~1..HEAD", "--format", "json", "--no-html"])
+    assert exit_range == 1
+    payload_range = json.loads(capsys.readouterr().out)
+    assert payload_range["scanned_files"] == 1
+    assert payload_range["findings"][0]["file"] == "api.ts"
+
+def test_cli_base_and_changed_fail_explicitly_on_invalid_inputs(tmp_path: Path, capsys) -> None:
+    import subprocess
+    import pytest
+
+    (tmp_path / 'api.ts').write_text('res.status(500).json({ error: err.stack });\n', encoding='utf-8')
+    # Non-git directory must fail with exit 2 instead of falling back to full scan
+    rc_nogit = cli.main([str(tmp_path), '--base', 'HEAD', '--format', 'json', '--no-html'])
+    assert rc_nogit == 2
+    assert '[ERROR]' in capsys.readouterr().err
+
+    subprocess.run(['git', 'init'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=tmp_path, check=True, capture_output=True)
+
+    # Invalid ref / option-like ref / empty --base must fail with exit 2
+    assert cli.main([str(tmp_path), '--base', 'nonexistent_ref_xyz', '--format', 'json', '--no-html']) == 2
+    assert cli.main([str(tmp_path), '--base=-U0', '--format', 'json', '--no-html']) == 2
+    assert cli.main([str(tmp_path), '--base', '   ', '--format', 'json', '--no-html']) == 2
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main([str(tmp_path), '--changed', '--base', 'HEAD'])
+    assert exc_info.value.code == 2
+
+
+def test_cli_base_works_in_monorepo_subdirectory(tmp_path: Path, capsys) -> None:
+    import subprocess
+
+    subprocess.run(['git', 'init'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=tmp_path, check=True, capture_output=True)
+    sub = tmp_path / 'packages' / 'app'
+    sub.mkdir(parents=True)
+    (sub / 'pyproject.toml').write_text('[project]\nname=pp\
+', encoding='utf-8')
+    (sub / 'old.ts').write_text('res.status(500).json({ error: err.stack });\n', encoding='utf-8')
+    subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=tmp_path, check=True, capture_output=True)
+    (sub / 'clean.py').write_text('x = 1\n', encoding='utf-8')
+    rc = cli.main([str(sub), '--base', 'HEAD', '--format', 'json', '--no-html'])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['scanned_files'] == 1
+    assert payload['findings'] == []
