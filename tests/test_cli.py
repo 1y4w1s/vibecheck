@@ -115,6 +115,7 @@ def test_cli_base_scans_committed_branch_diff_and_untracked(tmp_path: Path, caps
 
 def test_cli_base_and_changed_fail_explicitly_on_invalid_inputs(tmp_path: Path, capsys) -> None:
     import subprocess
+
     import pytest
 
     (tmp_path / 'api.ts').write_text('res.status(500).json({ error: err.stack });\n', encoding='utf-8')
