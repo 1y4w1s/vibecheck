@@ -182,3 +182,25 @@ def test_cli_extracts_safe_ci_lint_commands_from_workflow(tmp_path: Path, capsys
         'ruff check src tests',
         'python scripts/install_skills.py --doctor',
     ]
+
+
+def test_cli_runs_standalone_vibecheck_json_guards_with_utf8_output(tmp_path: Path, capsys) -> None:
+    helper = tmp_path / 'emit_utf8.py'
+    helper.write_text(
+        'import sys\n'
+        'sys.stdout.buffer.write(b"ok \\xe4\\xb8\\xad\\xe6\\x96\\x87\\n")\n',
+        encoding='utf-8',
+    )
+    (tmp_path / '.vibecheck.json').write_text(
+        json.dumps({'project_guards': [{'name': 'utf8-guard', 'command': f'"{sys.executable}" "{helper}"'}]}),
+        encoding='utf-8',
+    )
+    exit_code = cli.main([str(tmp_path), '--format', 'json', '--run-guards', '--no-html'])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['schema_version'] == 1
+    assert payload['passed'] is True
+    assert len(payload['guard_results']) == 1
+    assert payload['guard_results'][0]['name'] == 'utf8-guard'
+    assert payload['guard_results'][0]['passed'] is True
+    assert '\u4e2d\u6587' in payload['guard_results'][0]['output_tail']

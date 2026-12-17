@@ -5,10 +5,11 @@ lang: zh-CN
 source_files: []
 ---
 
-# vibecheck v0.2 PRD
+# vibecheck PRD（独立前哨 × `dev-skills` 互补伴侣）
 
 ## Goal
-让 Vibe Coder 在部署前运行一条零依赖本地命令，在 3 秒内扫出真实生产与部署阶段的高确定性盲区，并输出精确到 `file:line` 的白话 HTML 报告与可直接复制给 AI 修复的 Prompt。
+1. **独立使用**：让 Vibe Coder 在部署前运行一条零依赖本地命令，在 3 秒内扫出真实生产与部署阶段的高确定性盲区，并输出精确到 `file:line` 的白话 HTML 报告与可直接复制给 AI 修复的 Prompt。
+2. **与 `dev-skills` 相辅相成**：作为部署/环境态前哨、项目原生守卫发现器（含安全 `ci-lint` 提取与 `.vibecheck.json`/`.dev-skills.json` 守卫执行）和版本化 JSON + `fix_prompt` 供给方，与 `dev-skills` 的写前高杠杆先验及深度多语言 AST/运行时门禁形成无重叠互补。
 
 ## Scope (v0.2 — 6 项高确定性静态检查)
 1. **`.env` 裸奔 (`VC_ENV_NOT_IGNORED`)**：存在 `.env*`（排除 `.env.example`/`.sample`/`.template`/`.dist`）但未被 `.gitignore` 忽略，或已被 `git` 追踪。

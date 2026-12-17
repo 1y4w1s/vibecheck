@@ -920,10 +920,12 @@ def detect_project_guards(root: Path) -> list[dict[str, str]]:
         if (root / policy_name).is_file():
             guards.append({'name': f'policy:{policy_name}', 'command': '', 'source': policy_name, 'kind': 'policy'})
 
-    ds_cfg = root / '.dev-skills.json'
-    if ds_cfg.is_file():
+    for cfg_name, cfg_kind in (('.vibecheck.json', 'configured'), ('.dev-skills.json', 'dev-skills')):
+        cfg_path = root / cfg_name
+        if not cfg_path.is_file():
+            continue
         try:
-            parsed = json.loads(ds_cfg.read_text(encoding='utf-8-sig', errors='replace'))
+            parsed = json.loads(cfg_path.read_text(encoding='utf-8-sig', errors='replace'))
         except (OSError, ValueError):
             parsed = {}
         if isinstance(parsed, dict):
@@ -931,10 +933,10 @@ def detect_project_guards(root: Path) -> list[dict[str, str]]:
             if isinstance(raw_guards, list):
                 for idx, entry in enumerate(raw_guards, start=1):
                     if isinstance(entry, str) and entry.strip():
-                        guards.append({'name': f'guard-{idx}', 'command': entry.strip(), 'source': '.dev-skills.json', 'kind': 'dev-skills'})
+                        guards.append({'name': f'guard-{idx}', 'command': entry.strip(), 'source': cfg_name, 'kind': cfg_kind})
                     elif isinstance(entry, dict) and isinstance(entry.get('command'), str) and entry['command'].strip():
                         g_name = str(entry.get('name') or f'guard-{idx}')
-                        guards.append({'name': g_name, 'command': entry['command'].strip(), 'source': '.dev-skills.json', 'kind': 'dev-skills'})
+                        guards.append({'name': g_name, 'command': entry['command'].strip(), 'source': cfg_name, 'kind': cfg_kind})
 
     return guards
 

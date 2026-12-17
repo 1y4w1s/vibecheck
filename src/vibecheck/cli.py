@@ -30,7 +30,7 @@ def _run_configured_guards(root: Path, project_guards: list[dict[str, str]]) -> 
 
     results: list[dict[str, Any]] = []
     for guard in project_guards:
-        if guard.get('kind') != 'dev-skills':
+        if guard.get('kind') not in {'configured', 'dev-skills'}:
             continue
         cmd = guard.get('command', '').strip()
         if not cmd:
@@ -47,6 +47,8 @@ def _run_configured_guards(root: Path, project_guards: list[dict[str, str]]) -> 
                 cwd=str(root),
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=60,
                 check=False,
             )
@@ -85,7 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
     scope_group = parser.add_mutually_exclusive_group()
     scope_group.add_argument('--changed', action='store_true', help='Scan only modified, staged, or untracked git files.')
     scope_group.add_argument('--base', dest='diff_base', default=None, help='Scan files changed relative to a git ref or range.')
-    parser.add_argument('--run-guards', action='store_true', help='Run project_guards configured in .dev-skills.json.')
+    parser.add_argument(
+        '--run-guards',
+        action='store_true',
+        help='Run configured project_guards from .vibecheck.json or .dev-skills.json.',
+    )
     parser.add_argument('--no-html', action='store_true', help='Skip writing the HTML report file.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     return parser
@@ -113,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.format == 'json':
         payload = {
+            'schema_version': 1,
             'target': scan_result.target,
             'profile': scan_result.profile,
             'scanned_files': scan_result.scanned_files,
