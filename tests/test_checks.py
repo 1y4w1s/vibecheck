@@ -273,3 +273,20 @@ def test_scan_prunes_gitignored_dirs_without_skipping_negated_or_tracked(tmp_pat
     report = checks.scan_project(tmp_path)
     assert report.scanned_files == 1
     assert not any(f.file.startswith('tmp/') for f in report.findings)
+
+
+def test_scan_skips_named_virtualenvs_and_site_packages(tmp_path: Path) -> None:
+    (tmp_path / 'app.py').write_text('x = 1\n', encoding='utf-8')
+    for skip_rel in (
+        '.venv-mcp/Lib/site-packages/pkg.py',
+        'venv_dev/lib/mod.py',
+        'custom_env/lib/tool.py',
+    ):
+        fp = tmp_path / skip_rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('API_KEY = "sk-live-secret-1234567890abcdef"\n', encoding='utf-8')
+    (tmp_path / 'custom_env' / 'pyvenv.cfg').write_text('home = /usr\n', encoding='utf-8')
+
+    report = checks.scan_project(tmp_path, profile='strict')
+    assert report.scanned_files == 1
+    assert report.findings == []

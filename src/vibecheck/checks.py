@@ -30,6 +30,15 @@ SKIP_DIRS = {
     '.cache',
 }
 
+
+def _is_skipped_dir(name: str) -> bool:
+    return (
+        name in SKIP_DIRS
+        or name == 'site-packages'
+        or name.startswith(('.venv-', '.venv_', 'venv-', 'venv_', 'dist-'))
+    )
+
+
 TEST_DIRS = {'tests', 'test', '__tests__'}
 
 ENV_TEMPLATE_SUFFIXES = ('.example', '.sample', '.template', '.dist')
@@ -1123,7 +1132,7 @@ def scan_project(
                 rel_parts = candidate.relative_to(resolved_root).parts
             except ValueError:
                 continue
-            if any(part in SKIP_DIRS or (not include_tests and part in TEST_DIRS) for part in rel_parts[:-1]):
+            if any(_is_skipped_dir(part) or (not include_tests and part in TEST_DIRS) for part in rel_parts[:-1]):
                 continue
             counted, file_findings = _scan_single_file(
                 candidate,
@@ -1146,7 +1155,11 @@ def scan_project(
             rel_dir = '' if current_dir == root else current_dir.relative_to(root).as_posix()
             kept_dirs: list[str] = []
             for d in dirnames:
-                if d in SKIP_DIRS or (not include_tests and d in TEST_DIRS):
+                if (
+                    _is_skipped_dir(d)
+                    or (not include_tests and d in TEST_DIRS)
+                    or (current_dir / d / 'pyvenv.cfg').is_file()
+                ):
                     continue
                 child_rel = f'{rel_dir}/{d}' if rel_dir else d
                 if _is_dir_prunable_by_gitignore(
