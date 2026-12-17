@@ -343,3 +343,29 @@ def test_python_unsafe_yaml_and_wildcard_cors_ast_checked(tmp_path: Path) -> Non
         ('server.ts', 'VC_WILDCARD_CORS_CREDENTIALS'),
     }
 
+
+def test_commented_out_js_cors_and_gha_permissions_do_not_false_positive(tmp_path: Path) -> None:
+    wf = tmp_path / '.github' / 'workflows'
+    wf.mkdir(parents=True)
+    (wf / 'ci.yml').write_text(
+        'name: CI\n'
+        '# permissions: write-all\n'
+        'permissions:\n'
+        '  contents: read\n'
+        'jobs:\n'
+        '  test:\n'
+        '    runs-on: ubuntu-latest\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'commented.ts').write_text(
+        '// app.use(cors({ origin: "*", credentials: true }));\n'
+        '/*\n'
+        'app.use(cors({ origin: "*", credentials: true }));\n'
+        '*/\n'
+        'export const ok = true;\n',
+        encoding='utf-8',
+    )
+    report_out = checks.scan_project(tmp_path)
+    assert report_out.findings == []
+
+
