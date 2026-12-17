@@ -169,6 +169,69 @@ def _is_env_template(name: str) -> bool:
     return any(lower.endswith(suffix) for suffix in ENV_TEMPLATE_SUFFIXES)
 
 
+_SENSITIVE_CREDENTIAL_NAMES = frozenset({
+    'userlist.txt',
+    '.pgpass',
+    '.netrc',
+    '.htpasswd',
+    'id_rsa',
+    'id_ed25519',
+    'id_ecdsa',
+    'id_dsa',
+    'credentials.json',
+    'service-account.json',
+    'service_account.json',
+})
+
+_SENSITIVE_CREDENTIAL_SUFFIXES = (
+    '.pem',
+    '.key',
+    '.p12',
+    '.pfx',
+    '.jks',
+    '.keystore',
+    '.kdbx',
+)
+
+
+def _is_sensitive_credential_file(name: str) -> bool:
+    lower = name.lower()
+    if lower in _SENSITIVE_CREDENTIAL_NAMES:
+        return True
+    if any(lower.endswith(suffix) for suffix in _SENSITIVE_CREDENTIAL_SUFFIXES):
+        return True
+    if lower.endswith('.json') and ('service-account' in lower or 'service_account' in lower):
+        return True
+    return False
+
+
+def _check_credential_file(
+    rel_posix: str,
+    name: str,
+    gitignore_patterns: list[str],
+    tracked_files: set[str],
+) -> list[Finding]:
+    is_tracked = rel_posix in tracked_files
+    is_ignored = _is_ignored_by_gitignore(rel_posix, name, gitignore_patterns)
+    if not is_tracked and is_ignored:
+        return []
+    reason = 'already tracked by git' if is_tracked else 'not ignored by .gitignore'
+    return [
+        Finding(
+            rule_id='VC_CREDENTIAL_FILE_NOT_IGNORED',
+            severity='high',
+            file=rel_posix,
+            line=1,
+            summary=f'Credential or key file {rel_posix} is {reason} and risks leaking secrets into version control.',
+            fix_prompt=(
+                f'Add "{rel_posix}" to .gitignore'
+                + (f' and run "git rm --cached {rel_posix}"' if is_tracked else '')
+                + ' so real credentials or private keys are never committed.'
+            ),
+        )
+    ]
+
+
 def _is_dockerfile(name: str) -> bool:
     return name == 'Dockerfile' or name.startswith('Dockerfile.')
 
@@ -663,21 +726,28 @@ def _scan_single_file(
     name = file_path.name
     suffix = file_path.suffix.lower()
     is_env = _is_env_file(name) and not _is_env_template(name)
+    is_cred = _is_sensitive_credential_file(name) and not _is_env_template(name)
     is_client = suffix in CLIENT_CODE_EXTS
     is_sql = suffix in SQL_EXTS
     is_err_src = suffix in JS_ERROR_EXTS or suffix == '.py'
     is_deploy = name in DEPLOY_CONFIG_NAMES or _is_dockerfile(name)
 
-    if not (is_env or is_client or is_sql or is_err_src or is_deploy):
-        return False, []
-
-    try:
-        text = file_path.read_text(encoding='utf-8', errors='replace')
-    except OSError:
+    if not (is_env or is_cred or is_client or is_sql or is_err_src or is_deploy):
         return False, []
 
     rel_posix = file_path.relative_to(root).as_posix()
     findings: list[Finding] = []
+    if is_cred:
+        findings.extend(_check_credential_file(rel_posix, name, gitignore_patterns, tracked_files))
+
+    if not (is_env or is_client or is_sql or is_err_src or is_deploy):
+        return True, findings
+
+    try:
+        text = file_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return bool(is_cred), findings
+
     if is_env:
         findings.extend(_check_env_file(rel_posix, name, text, gitignore_patterns, tracked_files))
     if is_client:

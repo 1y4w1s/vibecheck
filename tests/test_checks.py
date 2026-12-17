@@ -241,3 +241,19 @@ def test_test_directories_skipped_by_default_unless_include_tests(tmp_path: Path
 
     assert checks.scan_project(tmp_path).findings == []
     assert len(checks.scan_project(tmp_path, include_tests=True).findings) == 1
+
+
+def test_unignored_credential_files_flagged_while_ignored_and_templates_pass(tmp_path: Path) -> None:
+    pgbouncer_dir = tmp_path / 'docker' / 'pgbouncer'
+    pgbouncer_dir.mkdir(parents=True)
+    (pgbouncer_dir / 'userlist.txt').write_text('"postgres" "md5deadbeef"\n', encoding='utf-8')
+    (pgbouncer_dir / 'userlist.txt.example').write_text('"postgres" "changeme"\n', encoding='utf-8')
+    (tmp_path / 'server.key').write_text('-----BEGIN PRIVATE KEY-----\n', encoding='utf-8')
+    (tmp_path / 'ignored.pem').write_text('-----BEGIN PRIVATE KEY-----\n', encoding='utf-8')
+    (tmp_path / '.gitignore').write_text('ignored.pem\n', encoding='utf-8')
+
+    report_out = checks.scan_project(tmp_path)
+    cred_files = {
+        f.file for f in report_out.findings if f.rule_id == 'VC_CREDENTIAL_FILE_NOT_IGNORED'
+    }
+    assert cred_files == {'docker/pgbouncer/userlist.txt', 'server.key'}
