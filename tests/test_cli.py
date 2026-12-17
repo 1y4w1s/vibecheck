@@ -164,6 +164,8 @@ def test_cli_extracts_safe_ci_lint_commands_from_workflow(tmp_path: Path, capsys
     wf_dir = tmp_path / '.github' / 'workflows'
     wf_dir.mkdir(parents=True)
     (wf_dir / 'ci.yml').write_text(
+        'permissions:\n'
+        '  contents: read\n'
         'jobs:\n'
         '  test:\n'
         '    steps:\n'

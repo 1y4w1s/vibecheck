@@ -290,3 +290,56 @@ def test_scan_skips_named_virtualenvs_and_site_packages(tmp_path: Path) -> None:
     report = checks.scan_project(tmp_path, profile='strict')
     assert report.scanned_files == 1
     assert report.findings == []
+
+
+def test_gha_broad_permissions_flagged_and_minimal_passes(tmp_path: Path) -> None:
+    wf_dir = tmp_path / '.github' / 'workflows'
+    wf_dir.mkdir(parents=True)
+    (wf_dir / 'bad_missing.yml').write_text(
+        'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
+        encoding='utf-8',
+    )
+    (wf_dir / 'bad_write.yaml').write_text(
+        'name: CI\non: [push]\npermissions: write-all\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
+        encoding='utf-8',
+    )
+    (wf_dir / 'good.yml').write_text(
+        'name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
+        encoding='utf-8',
+    )
+    report_out = checks.scan_project(tmp_path)
+    flagged = {f.file for f in report_out.findings if f.rule_id == 'VC_GHA_BROAD_PERMISSIONS'}
+    assert flagged == {'.github/workflows/bad_missing.yml', '.github/workflows/bad_write.yaml'}
+
+
+def test_python_unsafe_yaml_and_wildcard_cors_ast_checked(tmp_path: Path) -> None:
+    (tmp_path / 'bad.py').write_text(
+        'import yaml\n'
+        'from fastapi.middleware.cors import CORSMiddleware\n'
+        'def parse(s):\n'
+        '    return yaml.load(s)\n'
+        'def setup(app):\n'
+        '    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True)\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'good.py').write_text(
+        'import yaml\n'
+        'DOC = "yaml.load(s) allow_credentials=True allow_origins=[\'*\']"\n'
+        'def parse(s):\n'
+        '    return yaml.load(s, Loader=yaml.SafeLoader)\n'
+        'def setup(app):\n'
+        '    app.add_middleware(CORSMiddleware, allow_origins=["https://app.example.com"], allow_credentials=True)\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'server.ts').write_text(
+        'app.use(cors({ origin: "*", credentials: true }));\n',
+        encoding='utf-8',
+    )
+    report_out = checks.scan_project(tmp_path)
+    got = {(f.file, f.rule_id) for f in report_out.findings}
+    assert got == {
+        ('bad.py', 'VC_UNSAFE_YAML_LOAD'),
+        ('bad.py', 'VC_WILDCARD_CORS_CREDENTIALS'),
+        ('server.ts', 'VC_WILDCARD_CORS_CREDENTIALS'),
+    }
+

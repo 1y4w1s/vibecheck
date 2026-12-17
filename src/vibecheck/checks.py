@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
 import os
@@ -761,6 +762,152 @@ def _check_deploy_file(rel_posix: str, name: str, text: str, file_path: Path, ro
     return findings
 
 
+GHA_PERMISSIONS_RE = re.compile(r'^\s*permissions\s*:', re.MULTILINE)
+GHA_WRITE_ALL_RE = re.compile(r'^\s*permissions\s*:\s*write-all\b', re.MULTILINE)
+GHA_JOBS_RE = re.compile(r'^\s*jobs\s*:', re.MULTILINE)
+JS_CORS_WILDCARD_RE = re.compile(
+    r'\bcors\s*\(\s*\{[^}]{0,400}(?:origin\s*:\s*["\']\*["\'][^}]{0,300}credentials\s*:\s*true'
+    r'|credentials\s*:\s*true[^}]{0,300}origin\s*:\s*["\']\*["\'])',
+    re.DOTALL,
+)
+_SAFE_YAML_LOADERS = frozenset({'SafeLoader', 'CSafeLoader', 'BaseLoader', 'CBaseLoader'})
+
+
+def _check_gha_workflow(rel_posix: str, text: str) -> list[Finding]:
+    if not GHA_JOBS_RE.search(text):
+        return []
+    m_wa = GHA_WRITE_ALL_RE.search(text)
+    if m_wa:
+        return [
+            Finding(
+                rule_id='VC_GHA_BROAD_PERMISSIONS',
+                severity='high',
+                file=rel_posix,
+                line=_line_for_offset(text, m_wa.start()),
+                summary=f'GitHub Actions workflow {rel_posix} grants overly broad "permissions: write-all".',
+                fix_prompt=f'Replace "permissions: write-all" in {rel_posix} with minimal permissions (e.g. "permissions:\\n  contents: read").',
+            )
+        ]
+    if not GHA_PERMISSIONS_RE.search(text):
+        m_jobs = GHA_JOBS_RE.search(text)
+        line = _line_for_offset(text, m_jobs.start()) if m_jobs else 1
+        return [
+            Finding(
+                rule_id='VC_GHA_BROAD_PERMISSIONS',
+                severity='high',
+                file=rel_posix,
+                line=line,
+                summary=f'GitHub Actions workflow {rel_posix} is missing explicit minimal permissions.',
+                fix_prompt=f'Add top-level "permissions:\\n  contents: read" to {rel_posix} to follow least privilege for GITHUB_TOKEN.',
+            )
+        ]
+    return []
+
+
+def _py_expr_contains_star(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and node.value == '*':
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(isinstance(el, ast.Constant) and el.value == '*' for el in node.elts)
+    return False
+
+
+def _check_python_redlines(rel_posix: str, text: str) -> list[Finding]:
+    has_yaml = 'yaml' in text and 'load' in text
+    has_cors = 'allow_credentials' in text and '*' in text
+    if not (has_yaml or has_cors):
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if has_yaml and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == 'yaml':
+            if func.attr == 'unsafe_load':
+                findings.append(
+                    Finding(
+                        rule_id='VC_UNSAFE_YAML_LOAD',
+                        severity='critical',
+                        file=rel_posix,
+                        line=node.lineno,
+                        summary=f'yaml.unsafe_load() in {rel_posix}:{node.lineno} allows arbitrary Python object execution.',
+                        fix_prompt=f'Replace yaml.unsafe_load() at {rel_posix}:{node.lineno} with yaml.safe_load().',
+                    )
+                )
+            elif func.attr == 'load':
+                safe_loader = False
+                for kw in node.keywords:
+                    if kw.arg == 'Loader':
+                        if isinstance(kw.value, ast.Name) and kw.value.id in _SAFE_YAML_LOADERS:
+                            safe_loader = True
+                        elif isinstance(kw.value, ast.Attribute) and kw.value.attr in _SAFE_YAML_LOADERS:
+                            safe_loader = True
+                if not safe_loader:
+                    findings.append(
+                        Finding(
+                            rule_id='VC_UNSAFE_YAML_LOAD',
+                            severity='critical',
+                            file=rel_posix,
+                            line=node.lineno,
+                            summary=f'yaml.load() without SafeLoader in {rel_posix}:{node.lineno} allows arbitrary code execution.',
+                            fix_prompt=f'Use yaml.safe_load() or pass Loader=yaml.SafeLoader at {rel_posix}:{node.lineno}.',
+                        )
+                    )
+        if has_cors:
+            is_cors_call = False
+            if isinstance(func, ast.Name) and func.id in {'CORSMiddleware', 'CORS'}:
+                is_cors_call = True
+            elif isinstance(func, ast.Attribute) and func.attr == 'add_middleware':
+                if node.args and (
+                    (isinstance(node.args[0], ast.Name) and node.args[0].id == 'CORSMiddleware')
+                    or (isinstance(node.args[0], ast.Attribute) and node.args[0].attr == 'CORSMiddleware')
+                ):
+                    is_cors_call = True
+            if is_cors_call:
+                creds_true = False
+                star_origin = False
+                for kw in node.keywords:
+                    if kw.arg == 'allow_credentials' and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        creds_true = True
+                    elif kw.arg == 'allow_origins' and _py_expr_contains_star(kw.value):
+                        star_origin = True
+                if creds_true and star_origin:
+                    findings.append(
+                        Finding(
+                            rule_id='VC_WILDCARD_CORS_CREDENTIALS',
+                            severity='high',
+                            file=rel_posix,
+                            line=node.lineno,
+                            summary=f'Wildcard CORS allow_origins=["*"] combined with allow_credentials=True in {rel_posix}:{node.lineno}.',
+                            fix_prompt=f'Replace wildcard "*" in allow_origins at {rel_posix}:{node.lineno} with explicit trusted origins.',
+                        )
+                    )
+    return findings
+
+
+def _check_js_cors_wildcard(rel_posix: str, text: str) -> list[Finding]:
+    if 'cors(' not in text or 'credentials' not in text or '*' not in text:
+        return []
+    m = JS_CORS_WILDCARD_RE.search(text)
+    if not m:
+        return []
+    line = _line_for_offset(text, m.start())
+    return [
+        Finding(
+            rule_id='VC_WILDCARD_CORS_CREDENTIALS',
+            severity='high',
+            file=rel_posix,
+            line=line,
+            summary=f'Wildcard CORS origin "*" combined with credentials: true in {rel_posix}:{line}.',
+            fix_prompt=f'Replace origin: "*" at {rel_posix}:{line} with an explicit allowlist of trusted origins.',
+        )
+    ]
+
+
 def _scan_single_file(
     file_path: Path,
     root: Path,
@@ -769,22 +916,23 @@ def _scan_single_file(
 ) -> tuple[bool, list[Finding]]:
     name = file_path.name
     suffix = file_path.suffix.lower()
+    rel_posix = file_path.relative_to(root).as_posix()
     is_env = _is_env_file(name) and not _is_env_template(name)
     is_cred = _is_sensitive_credential_file(name) and not _is_env_template(name)
     is_client = suffix in CLIENT_CODE_EXTS
     is_sql = suffix in SQL_EXTS
     is_err_src = suffix in JS_ERROR_EXTS or suffix == '.py'
     is_deploy = name in DEPLOY_CONFIG_NAMES or _is_dockerfile(name)
+    is_gha = rel_posix.startswith('.github/workflows/') and suffix in {'.yml', '.yaml'}
 
-    if not (is_env or is_cred or is_client or is_sql or is_err_src or is_deploy):
+    if not (is_env or is_cred or is_client or is_sql or is_err_src or is_deploy or is_gha):
         return False, []
 
-    rel_posix = file_path.relative_to(root).as_posix()
     findings: list[Finding] = []
     if is_cred:
         findings.extend(_check_credential_file(rel_posix, name, gitignore_patterns, tracked_files))
 
-    if not (is_env or is_client or is_sql or is_err_src or is_deploy):
+    if not (is_env or is_client or is_sql or is_err_src or is_deploy or is_gha):
         return True, findings
 
     try:
@@ -800,8 +948,14 @@ def _scan_single_file(
         findings.extend(_check_sql_file(rel_posix, text))
     if is_err_src:
         findings.extend(_check_error_leak(rel_posix, suffix, text))
+        if suffix == '.py':
+            findings.extend(_check_python_redlines(rel_posix, text))
+        else:
+            findings.extend(_check_js_cors_wildcard(rel_posix, text))
     if is_deploy:
         findings.extend(_check_deploy_file(rel_posix, name, text, file_path, root))
+    if is_gha:
+        findings.extend(_check_gha_workflow(rel_posix, text))
 
     return True, findings
 
