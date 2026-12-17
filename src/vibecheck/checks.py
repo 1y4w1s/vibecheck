@@ -249,6 +249,21 @@ def _load_gitignore_patterns(root: Path) -> list[str]:
     return patterns
 
 
+def _load_gitignore_negations(root: Path) -> list[str]:
+    gitignore = root / '.gitignore'
+    if not gitignore.is_file():
+        return []
+    negations: list[str] = []
+    for raw in gitignore.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw.strip()
+        if not line.startswith('!'):
+            continue
+        cleaned = line[1:].strip().lstrip('/').rstrip('/')
+        if cleaned:
+            negations.append(cleaned)
+    return negations
+
+
 def _is_ignored_by_gitignore(rel_posix: str, name: str, patterns: list[str]) -> bool:
     for pat in patterns:
         cleaned = pat.rstrip('/')
@@ -257,6 +272,26 @@ def _is_ignored_by_gitignore(rel_posix: str, name: str, patterns: list[str]) -> 
         if fnmatch.fnmatch(rel_posix, f'*/{cleaned}'):
             return True
     return False
+
+
+def _is_dir_prunable_by_gitignore(
+    rel_dir_posix: str,
+    dir_name: str,
+    patterns: list[str],
+    negations: list[str],
+    tracked_dir_prefixes: set[str],
+) -> bool:
+    if not patterns:
+        return False
+    if rel_dir_posix in tracked_dir_prefixes:
+        return False
+    if not _is_ignored_by_gitignore(rel_dir_posix, dir_name, patterns):
+        return False
+    prefix = f'{rel_dir_posix}/'
+    for neg in negations:
+        if neg == rel_dir_posix or neg.startswith(prefix) or rel_dir_posix.startswith(f'{neg}/'):
+            return False
+    return True
 
 
 def _get_git_tracked_files(root: Path) -> set[str]:
@@ -1100,13 +1135,30 @@ def scan_project(
                 scanned_files += 1
                 findings.extend(file_findings)
     else:
+        gitignore_negations = _load_gitignore_negations(root)
+        tracked_dir_prefixes: set[str] = set()
+        for tf in tracked_files:
+            parts = tf.split('/')
+            for idx in range(1, len(parts)):
+                tracked_dir_prefixes.add('/'.join(parts[:idx]))
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in SKIP_DIRS and (include_tests or d not in TEST_DIRS)
-            ]
             current_dir = Path(dirpath)
+            rel_dir = '' if current_dir == root else current_dir.relative_to(root).as_posix()
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                if d in SKIP_DIRS or (not include_tests and d in TEST_DIRS):
+                    continue
+                child_rel = f'{rel_dir}/{d}' if rel_dir else d
+                if _is_dir_prunable_by_gitignore(
+                    child_rel,
+                    d,
+                    gitignore_patterns,
+                    gitignore_negations,
+                    tracked_dir_prefixes,
+                ):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for filename in sorted(filenames):
                 counted, file_findings = _scan_single_file(
                     current_dir / filename,

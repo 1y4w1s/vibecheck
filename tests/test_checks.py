@@ -257,3 +257,19 @@ def test_unignored_credential_files_flagged_while_ignored_and_templates_pass(tmp
         f.file for f in report_out.findings if f.rule_id == 'VC_CREDENTIAL_FILE_NOT_IGNORED'
     }
     assert cred_files == {'docker/pgbouncer/userlist.txt', 'server.key'}
+
+
+def test_scan_prunes_gitignored_dirs_without_skipping_negated_or_tracked(tmp_path: Path) -> None:
+    (tmp_path / '.gitignore').write_text(
+        'tmp/\ndocs/*\n!docs/allowed/\n',
+        encoding='utf-8',
+    )
+    (tmp_path / 'tmp').mkdir()
+    (tmp_path / 'tmp' / 'scratch.py').write_text('API_KEY = "sk-live-secret-1234567890abcdef"\n', encoding='utf-8')
+    (tmp_path / 'docs' / 'allowed').mkdir(parents=True)
+    (tmp_path / 'docs' / 'allowed' / 'ok.md').write_text('# ok\n', encoding='utf-8')
+    (tmp_path / 'app.py').write_text('x = 1\n', encoding='utf-8')
+
+    report = checks.scan_project(tmp_path)
+    assert report.scanned_files == 1
+    assert not any(f.file.startswith('tmp/') for f in report.findings)
