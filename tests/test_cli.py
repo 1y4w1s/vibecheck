@@ -204,5 +204,42 @@ def test_cli_runs_standalone_vibecheck_json_guards_with_utf8_output(tmp_path: Pa
     assert payload['passed'] is True
     assert len(payload['guard_results']) == 1
     assert payload['guard_results'][0]['name'] == 'utf8-guard'
+    assert payload['guard_results'][0]['status'] == 'PASS'
     assert payload['guard_results'][0]['passed'] is True
     assert '\u4e2d\u6587' in payload['guard_results'][0]['output_tail']
+
+
+def test_cli_reports_unknown_status_for_missing_guard_runtime(tmp_path: Path, capsys) -> None:
+    (tmp_path / '.vibecheck.json').write_text(
+        json.dumps({'project_guards': [{'name': 'missing-bin', 'command': 'nonexistent_guard_binary_xyz --check'}]}),
+        encoding='utf-8',
+    )
+    exit_code = cli.main([str(tmp_path), '--format', 'json', '--run-guards', '--no-html'])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['status'] == 'UNKNOWN'
+    assert payload['passed'] is False
+    assert payload['guard_results'][0]['status'] == 'UNKNOWN'
+    assert payload['guard_results'][0]['reason'] == 'missing_or_denied_runtime'
+    assert payload['guard_results'][0]['exit_code'] is None
+
+
+def test_cli_reports_fail_over_unknown_when_guard_fails(tmp_path: Path, capsys) -> None:
+    (tmp_path / '.vibecheck.json').write_text(
+        json.dumps(
+            {
+                'project_guards': [
+                    {'name': 'missing-bin', 'command': 'nonexistent_guard_binary_xyz --check'},
+                    {'name': 'fail-guard', 'command': f'"{sys.executable}" -c "import sys; sys.exit(1)"'},
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    exit_code = cli.main([str(tmp_path), '--format', 'json', '--run-guards', '--no-html'])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['status'] == 'FAIL'
+    assert payload['passed'] is False
+    statuses = {g['name']: g['status'] for g in payload['guard_results']}
+    assert statuses == {'missing-bin': 'UNKNOWN', 'fail-guard': 'FAIL'}
